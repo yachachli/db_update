@@ -210,7 +210,9 @@ async def main():
             logging.info(f"  got roster teams for {len(roster_team_by_player_id)} players")
 
         logging.info("creating dataframes")
-        df_teams = pl.DataFrame(data_teams["body"])
+        # Tank01 adds optional keys to some records (e.g. "cbsBDay" on players, Nov 24, 2026).
+        # Infer the schema from every record so a new key late in the list can't crash the update.
+        df_teams = pl.DataFrame(data_teams["body"], infer_schema_length=None)
         df_teams = df_teams.with_columns(
             pl.concat_str(
                 [
@@ -325,7 +327,7 @@ async def main():
         logging.info(f" got {len(rows_teams)} teams")
 
         logging.info(" creating dataframe")
-        df_players = pl.DataFrame(data_players["body"])
+        df_players = pl.DataFrame(data_players["body"], infer_schema_length=None)
         df_players = df_players.with_columns(pl.col("espnID").cast(pl.Int64))
         df_players = df_players.with_columns(
             team=pl.when(pl.col("team") == "WSH")
@@ -512,7 +514,7 @@ async def main():
                     v["kickingPts"] = try_float(Kicking.get("kickingPts", 0.0))
 
                 games.append(v)
-        df_games = pl.DataFrame(games, infer_schema_length=2000)
+        df_games = pl.DataFrame(games, infer_schema_length=None)
         logging.info("  creating games dataframe")
 
         logging.info("  connecting to database")
