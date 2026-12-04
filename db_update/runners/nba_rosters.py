@@ -18,6 +18,27 @@ def identity(name):
     return re.sub('[^a-z0-9]', '', value)
 
 
+def _parts(name):
+    value = ''.join(c for c in unicodedata.normalize('NFKD', name) if not unicodedata.combining(c))
+    value = re.sub(r'\b(jr|sr|ii|iii|iv)\b', '', value.lower().replace('.', ''))
+    return [w for w in re.split('[^a-z0-9]+', value) if w]
+
+
+def same_person(stored, provider_names):
+    """Exact normalized match, or the same surname with a shortened first name
+    (Tank01 renamed provider ID 94514265527 from Cameron Thomas to Cam Thomas on his trade)."""
+    if identity(stored) in {identity(n) for n in provider_names}:
+        return True
+    a = _parts(stored)
+    for name in provider_names:
+        b = _parts(name)
+        if len(a) >= 2 and len(b) >= 2 and a[1:] == b[1:]:
+            short, full = sorted((a[0], b[0]), key=len)
+            if len(short) >= 3 and full.startswith(short):
+                return True
+    return False
+
+
 def roster_plan(payload, players, teams):
     """Validate entire snapshot and resolve unique IDs before any writes."""
     if payload.get('statusCode') != 200 or not isinstance(payload.get('body'), list):
@@ -45,10 +66,12 @@ def roster_plan(payload, players, teams):
             if int(player['teamID']) != tid or ALIASES.get(player['team'], player['team']) != abv:
                 raise ValueError('Player and roster team conflict')
             seen_provider.add(pid)
-            names = {identity(player[k]) for k in ('longName','nbaComName','espnName','bRefName') if player.get(k)}
+            raw_names = [player[k] for k in ('longName','nbaComName','espnName','bRefName') if player.get(k)]
+            names = {identity(n) for n in raw_names}
             existing = by_id.get(pid)
-            if existing and identity(existing['name']) not in names:
-                raise ValueError('Provider ID/name identity conflict')
+            if existing and not same_person(existing['name'], raw_names):
+                raise ValueError(f"Provider ID/name identity conflict: provider {pid} is "
+                                 f"{player.get('longName')!r} but the database has {existing['name']!r}")
             if existing is None:
                 candidates = {int(p['player_id']): p for name in names for p in by_name.get(name, [])}
                 if len(candidates) > 1:
