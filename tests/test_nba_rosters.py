@@ -44,6 +44,17 @@ class RosterSafety(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'ID/name'):
             roster_plan(payload,[dict(player_id=100,name='Someone Else')],teams)
 
+    def test_shortened_first_name_is_same_player(self):
+        # Dec 2026: Tank01 renamed provider 94514265527 "Cameron Thomas" -> "Cam Thomas" after his trade to UTA.
+        payload,teams=fixture();payload['body'][0]['Roster']['100']['longName']='Cam Thomas'
+        plan=roster_plan(payload,[dict(player_id=100,name='Cameron Thomas',team_id=4)],teams)
+        self.assertEqual((plan[0]['player_id'],plan[0]['team_id']),(100,1))
+
+    def test_different_first_name_same_surname_still_rejected(self):
+        payload,teams=fixture();payload['body'][0]['Roster']['100']['longName']='Jalen Thomas'
+        with self.assertRaisesRegex(ValueError,"provider 100 is 'Jalen Thomas'"):
+            roster_plan(payload,[dict(player_id=100,name='Cameron Thomas')],teams)
+
     def test_inner_roster_team_conflict_rejected(self):
         payload,teams=fixture();payload['body'][0]['Roster']['100']['teamID']='30'
         with self.assertRaisesRegex(ValueError,'team conflict'):roster_plan(payload,[],teams)
