@@ -13,6 +13,7 @@ from nba_time import daily_fetch_dates
 from .db import get_engine, query_df
 from .tank01_client import Tank01Client
 from .game_parser import parse_game
+from .repeats import WINDOW_DAYS, repeat_of
 
 UPSERT_SQL = text("""
     INSERT INTO nba_game_results
@@ -43,7 +44,22 @@ def fetch_and_upsert_games(engine, client: Tank01Client, date_str: str) -> int:
     
     records = [parse_game(g, fallback_date=date_str) for g in raw_games]
     records = [r for r in records if r is not None]
-    
+    if records:
+        day = datetime.strptime(date_str, "%Y%m%d").date()
+        with engine.connect() as conn:
+            nearby = [dict(r) for r in conn.execute(text(
+                "SELECT game_id, game_date, home_team, away_team, home_score, away_score, status "
+                "FROM nba_game_results WHERE game_date BETWEEN :start AND :day"),
+                {"start": day - timedelta(days=WINDOW_DAYS), "day": day}).mappings()]
+        kept = []
+        for rec in records:
+            original = repeat_of(rec, nearby)
+            if original:
+                print(f"  {date_str}: skipping {rec['game_id']}: Tank01 repeated {original} (same teams and final score)")
+            else:
+                kept.append(rec)
+        records = kept
+
     if not records:
         print(f"  {date_str}: 0 games parsed (raw games: {len(raw_games)}, parsed: 0)")
         return 0
