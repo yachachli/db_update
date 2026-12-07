@@ -7,6 +7,7 @@ import requests
 from sqlalchemy import text
 from .db import get_engine
 from .game_parser import standardize_team
+from .repeats import WINDOW_DAYS, repeated_ids
 
 FIELDS = {'minutes_played':'mins','points':'pts','rebounds':'reb','assists':'ast',
  'steals':'stl','blocks':'blk','turnovers':'TOV','offensive_rebounds':'OffReb',
@@ -45,7 +46,10 @@ def validate_box(game, payload):
 def run_boxscores(engine, days=7, skip_complete=False):
     start=datetime.now(ZoneInfo('America/New_York')).date()-timedelta(days=days)
     with engine.connect() as conn:
-        games=[dict(r) for r in conn.execute(text("SELECT * FROM nba_game_results WHERE game_date>=:start AND status='completed' ORDER BY game_date"),{'start':start}).mappings()]
+        games=[dict(r) for r in conn.execute(text("SELECT * FROM nba_game_results WHERE game_date>=:start AND status='completed' ORDER BY game_date"),{'start':start-timedelta(days=WINDOW_DAYS)}).mappings()]
+    repeats=repeated_ids(games)
+    for gid in sorted(repeats):print(f"Skipping {gid}: repeat of an earlier game (same teams and final score)",flush=True)
+    games=[g for g in games if g['game_id'] not in repeats and g['game_date']>=start]
     key=os.environ.get('RAPIDAPI_KEY') or os.environ['TANK01_API_KEY']
     cols=['player_id','game_id','team_id',*FIELDS,'home_away','opponent','game_date','team_abv']
     sql=text('INSERT INTO nba_player_game_stats ('+','.join(cols)+') VALUES ('+','.join(':'+c for c in cols)+') ON CONFLICT (player_id,game_id) DO UPDATE SET '+','.join(c+'=EXCLUDED.'+c for c in cols if c not in ('player_id','game_id')))
