@@ -17,11 +17,15 @@ FIELDS = {'minutes_played':'mins','points':'pts','rebounds':'reb','assists':'ast
  'free_throw_attempts':'fta','three_point_fg_attempts':'tptfga','personal_fouls':'PF',
  'free_throws_made':'ftm','fantasy_points':'fantasyPoints'}
 
+class IncompleteBoxScore(RuntimeError):
+    """Tank01 has no final player box for a game our results table marks completed."""
+
+
 def validate_box(game, payload):
     body = payload.get('body', {})
     players = body.get('playerStats', {})
     if not players or str(body.get('gameStatus', '')).lower() not in ('completed','final'):
-        raise RuntimeError(f"Incomplete box score: {game['game_id']}")
+        raise IncompleteBoxScore(f"Incomplete box score: {game['game_id']}")
     rows=[]
     for pid,p in players.items():
         if p.get('mins') in (None, '', '--', 'DNP') or float(p['mins']) <= 0:
@@ -53,6 +57,12 @@ def run_boxscores(engine, days=7, skip_complete=False):
     key=os.environ.get('RAPIDAPI_KEY') or os.environ['TANK01_API_KEY']
     cols=['player_id','game_id','team_id',*FIELDS,'home_away','opponent','game_date','team_abv']
     sql=text('INSERT INTO nba_player_game_stats ('+','.join(cols)+') VALUES ('+','.join(':'+c for c in cols)+') ON CONFLICT (player_id,game_id) DO UPDATE SET '+','.join(c+'=EXCLUDED.'+c for c in cols if c not in ('player_id','game_id')))
+    # One older game that Tank01 never finalises must not stop every later slate from loading
+    # (Dec 11, 2026 SA@BOS blocked all NBA stats and picks from Dec 12). Only games before the
+    # newest slate may be skipped; the newest slate still fails loudly, and the publishers'
+    # own readiness check still verifies the prior slate before any picks go out.
+    newest = max((g['game_date'] for g in games), default=None)
+    skipped = []
     for game in games:
         if skip_complete:
             with engine.connect() as conn:
@@ -62,7 +72,14 @@ def run_boxscores(engine, days=7, skip_complete=False):
                 continue
         response=requests.get('https://tank01-fantasy-stats.p.rapidapi.com/getNBABoxScore',params={'gameID':game['game_id']},headers={'X-RapidAPI-Key':key,'X-RapidAPI-Host':'tank01-fantasy-stats.p.rapidapi.com'},timeout=60)
         response.raise_for_status()
-        rows=validate_box(game,response.json())
+        try:
+            rows=validate_box(game,response.json())
+        except IncompleteBoxScore as exc:
+            if game['game_date'] >= newest:
+                raise
+            skipped.append(game['game_id'])
+            print(f"::warning title=NBA box score skipped::{exc}; older than the newest slate ({newest}), continuing",flush=True)
+            continue
         with engine.begin() as conn:
             for row in rows:
                 known = conn.execute(text('SELECT player_id FROM nba_players WHERE player_id=:player_id'),row).scalar()
@@ -83,6 +100,9 @@ def run_boxscores(engine, days=7, skip_complete=False):
                     raise RuntimeError(f"Stored box scores do not reconcile: {game['game_id']}")
         print(f"Verified and stored {game['game_id']}: {len(rows)} player boxes",flush=True)
         time.sleep(.6)
+    if skipped:
+        print(f"Skipped {len(skipped)} older game(s) with no final Tank01 box: {', '.join(skipped)}",flush=True)
+    return skipped
 
 if __name__=='__main__':
     run_boxscores(get_engine())
