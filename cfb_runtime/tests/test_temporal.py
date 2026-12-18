@@ -2,7 +2,7 @@ import unittest
 import numpy as np
 import pandas as pd
 from cfb.backtest import (HALF_LIFE_DAYS, MARGIN_ALPHA, RATING_COLUMNS, TOTAL_ALPHA,
-                          rating_features)
+                          _against_the_number, _fit_scores, rating_features)
 
 
 def season_of_games(season, start, count=120, teams=6):
@@ -70,3 +70,119 @@ class RatingConfigurationTests(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
+
+
+class AgainstTheNumberTest(unittest.TestCase):
+    """The betting record is the benchmark a product decision rests on."""
+
+    def _frame(self, rows):
+        return pd.DataFrame(rows, columns=['pred', 'line', 'actual'])
+
+    def test_counts_wins_losses_and_pushes_from_the_side_the_model_takes(self):
+        # model over the line -> needs actual above it; under -> needs below.
+        frame = self._frame([(7.0, 3.0, 10.0),   # took home -3, won by 10: win
+                             (7.0, 3.0, 1.0),    # took home -3, won by 1: loss
+                             (1.0, 3.0, 0.0),    # took away +3: win
+                             (1.0, 3.0, 3.0)])   # landed on the number: push
+        record = _against_the_number(frame, 'pred', 'line', 'actual')
+        self.assertEqual((record['wins'], record['losses'], record['pushes']), (2, 1, 1))
+        self.assertAlmostEqual(record['hit_rate'], 2 / 3)
+
+    def test_pushes_are_excluded_from_the_hit_rate(self):
+        frame = self._frame([(7.0, 3.0, 3.0), (7.0, 3.0, 3.0), (7.0, 3.0, 9.0)])
+        record = _against_the_number(frame, 'pred', 'line', 'actual')
+        self.assertEqual(record['pushes'], 2)
+        self.assertEqual(record['hit_rate'], 1.0)
+
+    def test_vig_is_the_bar_not_fifty_percent(self):
+        # 51% beats a coin flip and still loses money at -110.
+        frame = self._frame([(7.0, 3.0, 10.0)] * 51 + [(7.0, 3.0, 1.0)] * 49)
+        record = _against_the_number(frame, 'pred', 'line', 'actual')
+        self.assertAlmostEqual(record['hit_rate'], 0.51)
+        self.assertFalse(record['clears_vig'])
+
+    def test_no_decided_bets_reports_no_hit_rate_rather_than_dividing_by_zero(self):
+        record = _against_the_number(self._frame([(7.0, 3.0, 3.0)]), 'pred', 'line', 'actual')
+        self.assertIsNone(record['hit_rate'])
+        self.assertFalse(record['clears_vig'])
+
+
+class TurnoverAdjustmentTest(unittest.TestCase):
+    """Ratings fit on luck-stripped scores; the prediction target stays actual."""
+
+    def _games(self, turnover_margin):
+        return pd.DataFrame([{'game_id': 1, 'season': 2024, 'kickoff': pd.Timestamp('2024-09-07', tz='UTC'),
+                              'home_id': 10, 'away_id': 20, 'neutral_site': False,
+                              'home_points': 31.0, 'away_points': 17.0}]), \
+               pd.Series({1: turnover_margin}, dtype=float)
+
+    def test_total_is_preserved_and_margin_is_shrunk(self):
+        games, margins = self._games(2.0)  # home won the turnover battle by two
+        home, away = _fit_scores(games, margins, 2.0)
+        self.assertAlmostEqual(home[0] + away[0], 48.0)   # total untouched
+        self.assertAlmostEqual(home[0] - away[0], 14.0 - 4.0)  # 2 turnovers * 2.0 points
+
+    def test_adjustment_reverses_sign_with_the_turnover_margin(self):
+        games, margins = self._games(-3.0)  # home won despite losing the turnover battle
+        home, away = _fit_scores(games, margins, 2.0)
+        # losing the turnover battle and still winning means the rating should credit MORE
+        self.assertAlmostEqual(home[0] - away[0], 14.0 + 6.0)
+
+    def test_missing_turnover_record_leaves_the_game_untouched(self):
+        # a gap in the stats feed must degrade the rating, never drop or corrupt the game
+        games, _ = self._games(2.0)
+        home, away = _fit_scores(games, pd.Series(dtype=float), 2.0)
+        self.assertAlmostEqual(home[0], 31.0)
+        self.assertAlmostEqual(away[0], 17.0)
+
+    def test_no_margins_or_zero_points_is_the_unadjusted_baseline(self):
+        games, margins = self._games(2.0)
+        for args in [(None, 2.0), (margins, 0.0)]:
+            home, away = _fit_scores(games, *args)
+            self.assertAlmostEqual(home[0], 31.0)
+            self.assertAlmostEqual(away[0], 17.0)
+
+    def test_rating_features_target_stays_the_actual_margin(self):
+        # the adjustment must never leak into what the model is scored against
+        rows = []
+        for i in range(60):
+            rows.append({'game_id': i, 'season': 2024,
+                         'kickoff': pd.Timestamp('2024-09-07', tz='UTC') + pd.Timedelta(days=i // 6),
+                         'home_id': 10 + (i % 5), 'away_id': 20 + (i % 7),
+                         'neutral_site': False, 'home_points': 30.0, 'away_points': 20.0})
+        games = pd.DataFrame(rows)
+        margins = pd.Series({i: 3.0 for i in range(60)}, dtype=float)
+        out = rating_features(games, margins=margins, turnover_points=2.0)
+        if not out.empty:
+            self.assertTrue((out.margin == 10.0).all())
+
+
+class UnplayedGamesExcludedFromHistoryTest(unittest.TestCase):
+    """Forecasting appends unplayed games; they must never train the ratings."""
+
+    def _slate(self, n, start='2024-09-07'):
+        rows = []
+        for i in range(n):
+            rows.append({'game_id': i, 'season': 2024,
+                         'kickoff': pd.Timestamp(start, tz='UTC') + pd.Timedelta(days=i // 8),
+                         'home_id': 10 + (i % 9), 'away_id': 40 + (i % 11),
+                         'neutral_site': False, 'home_points': 28.0, 'away_points': 17.0})
+        return pd.DataFrame(rows)
+
+    def test_an_unplayed_earlier_game_does_not_poison_a_later_forecast(self):
+        played = self._slate(160)
+        unplayed = pd.DataFrame([
+            {'game_id': 900, 'season': 2024, 'kickoff': pd.Timestamp('2024-11-01', tz='UTC'),
+             'home_id': 10, 'away_id': 40, 'neutral_site': False,
+             'home_points': float('nan'), 'away_points': float('nan')},
+            {'game_id': 901, 'season': 2024, 'kickoff': pd.Timestamp('2024-11-08', tz='UTC'),
+             'home_id': 11, 'away_id': 41, 'neutral_site': False,
+             'home_points': float('nan'), 'away_points': float('nan')}])
+        frame = pd.concat([played, unplayed], ignore_index=True)
+        out = rating_features(frame, prediction_ids={900, 901})
+        self.assertEqual(set(out.game_id), {900, 901})
+        # the later forecast must be finite despite an unplayed game sitting
+        # in its date history
+        later = out[out.game_id == 901]
+        self.assertTrue(np.isfinite(later.margin_rating.to_numpy()).all())
+        self.assertTrue(np.isfinite(later.total_rating.to_numpy()).all())

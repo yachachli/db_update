@@ -19,14 +19,15 @@ def plan(mode, season=None, lookback=3, analyses=0):
         raise ValueError('Unsupported season')
     return dict(mode=mode, season=year, recent_partitions=lookback,
                 analyses=analyses, retrain=False, market_ready=False,
-                stages=['schedule', 'team_stats', 'player_stats', 'lines', 'coverage', 'repair', 'outcomes']
+                stages=['schedule', 'team_stats', 'player_stats', 'lines', 'forecast',
+                        'coverage', 'repair', 'outcomes']
                 if mode == 'weekly'
                 # Coverage runs last in markets mode, and only reports. Odds
                 # collection does not read a single completed-game box score,
                 # but coverage used to gate it: two of six scheduled runs in
                 # October died at that stage and collected no lines at all,
                 # over a gap that had nothing to do with the odds provider.
-                else ['schedule', 'lines', 'props', 'identities', 'coverage'])
+                else ['schedule', 'lines', 'forecast', 'props', 'identities', 'coverage'])
 
 
 def coverage(year, lookback, blocking=True):
@@ -141,6 +142,16 @@ def run(mode='weekly', season=None, lookback=3, analyses=0, dry_run=False):
                     # Closing lines are the benchmark every backtest reports
                     # against, and upcoming games only get priced near kickoff.
                     ingest_lines([year], refresh=True)
+                elif stage == 'forecast':
+                    # Published projections for the upcoming slate. Runs after
+                    # lines so the market context it stores is the one just
+                    # collected, and never blocks: a stale projection is worth
+                    # less than a missed odds refresh.
+                    from cfb.forecast import forecast
+                    try:
+                        details['forecast'] = forecast()
+                    except Exception as exc:
+                        details['forecast'] = {'error': type(exc).__name__}
                 elif stage == 'coverage':
                     details['coverage'] = coverage(year, lookback, blocking=mode == 'weekly')
                 elif stage == 'repair':

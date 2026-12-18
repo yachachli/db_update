@@ -4,6 +4,12 @@ Score-based first baseline, not the eventual passing/rushing efficiency model.
 Ratings are refitted using only games from earlier UTC dates. The supervised
 mapping is trained only on previous seasons' walk-forward feature rows.
 
+Ratings are fitted on turnover-adjusted scores. A net turnover is worth 5.60
+points of margin but only 8.8% of turnover margin carries forward, so raw scores
+encode a large amount of luck as if it were team strength. Stripping part of it
+sharpens the ratings; see RESULTS.md for the measured effect and the chosen
+coefficient. The prediction target stays the actual margin.
+
 Margin and total are read off two separately regularized fits. Margin is a
 difference of four coefficients, where shrinkage pulls every matchup toward a
 coin flip; total is a sum, which benefits from much heavier shrinkage. Sharing
@@ -22,6 +28,11 @@ from cfb.data import ROOT, connect
 
 MARGIN_ALPHA = 0.2
 TOTAL_ALPHA = 20.0
+# Points of margin removed per net turnover when fitting ratings. The full
+# turnover value is 5.60 and 91% of it is unrepeatable, but turnover generation
+# carries some skill, so stripping everything overshoots. 2.0 was selected on
+# 2022-2025 and confirmed on a held-out 2026; the optimum is broad and flat.
+TURNOVER_POINTS = 2.0
 HALF_LIFE_DAYS = 240.0
 LOOKBACK_SEASONS = 3
 MIN_PAST_GAMES = 100
@@ -29,8 +40,48 @@ RATING_COLUMNS = ['game_id', 'season', 'kickoff', 'margin_rating', 'total_rating
                   'home_field', 'margin', 'total']
 RATING_CONFIG = {'margin_alpha': MARGIN_ALPHA, 'total_alpha': TOTAL_ALPHA,
                  'half_life_days': HALF_LIFE_DAYS, 'lookback_seasons': LOOKBACK_SEASONS,
+                 'turnover_points': TURNOVER_POINTS,
                  'decay': 'exponential on days before the prediction date',
                  'training_cutoff': 'prior UTC date'}
+
+TURNOVER_QUERY = '''WITH stat AS (
+    SELECT game_id, team_id,
+      (SELECT s->>'stat' FROM jsonb_array_elements(payload->'stats') s
+        WHERE s->>'category' = 'turnovers')::numeric AS giveaways
+    FROM cfb_model_v1.team_game_stats WHERE payload->'stats' IS NOT NULL)
+  SELECT g.game_id, a.giveaways - h.giveaways AS turnover_margin
+  FROM cfb_model_v1.games g
+  JOIN stat h ON h.game_id = g.game_id AND h.team_id = g.home_id
+  JOIN stat a ON a.game_id = g.game_id AND a.team_id = g.away_id
+  WHERE h.giveaways IS NOT NULL AND a.giveaways IS NOT NULL'''
+
+
+def turnover_margins():
+    """Net turnovers from the home team's perspective, keyed by game.
+
+    A team's 'turnovers' stat is what it gave away, so the home margin is the
+    away team's giveaways minus the home team's.
+    """
+    with connect() as conn:
+        rows = conn.execute(TURNOVER_QUERY).fetchall()
+    frame = pd.DataFrame(rows, columns=['game_id', 'turnover_margin'])
+    return frame.set_index('game_id').turnover_margin.astype(float)
+
+
+def _fit_scores(games, margins, points):
+    """Scores used to FIT ratings, with luck stripped. Totals are untouched.
+
+    Games with no turnover record keep their actual scores rather than being
+    dropped, so a gap in the stats feed degrades the rating instead of the slate.
+    """
+    home = games.home_points.to_numpy(float)
+    away = games.away_points.to_numpy(float)
+    if margins is None or not points:
+        return home, away
+    net = games.game_id.map(margins).to_numpy(dtype=float)
+    adjusted = np.where(np.isnan(net), 0.0, points * np.nan_to_num(net))
+    total, margin = home + away, (home - away) - adjusted
+    return (total + margin) / 2.0, (total - margin) / 2.0
 
 
 def _design(past, lookup, n, day, half_life_days):
@@ -44,7 +95,7 @@ def _design(past, lookup, n, day, half_life_days):
     cols = np.concatenate([home, n + away, np.full(m, 2 * n), away, n + home, np.full(m, 2 * n)])
     vals = np.concatenate([np.ones(m), np.ones(m), field, np.ones(m), np.ones(m), -field])
     x = csr_matrix((vals, (rows, cols)), shape=(2 * m, 2 * n + 1))
-    y = np.concatenate([past.home_points.to_numpy(float), past.away_points.to_numpy(float)])
+    y = np.concatenate([past.fit_home.to_numpy(float), past.fit_away.to_numpy(float)])
     age = np.array([(day - d).days for d in past.date], dtype=float)
     weight = 0.5 ** (age / half_life_days)
     return x, y, np.concatenate([weight, weight])
@@ -52,13 +103,15 @@ def _design(past, lookup, n, day, half_life_days):
 
 def rating_features(games, prediction_ids=None, margin_alpha=MARGIN_ALPHA,
                     total_alpha=TOTAL_ALPHA, half_life_days=HALF_LIFE_DAYS,
-                    lookback_seasons=LOOKBACK_SEASONS):
+                    lookback_seasons=LOOKBACK_SEASONS, margins=None,
+                    turnover_points=TURNOVER_POINTS):
     ids = sorted(set(games.home_id) | set(games.away_id))
     lookup = {t: i for i, t in enumerate(ids)}
     n = len(ids)
     records = []
     games = games.sort_values('kickoff').copy()
     games['date'] = pd.to_datetime(games.kickoff, utc=True).dt.date
+    games['fit_home'], games['fit_away'] = _fit_scores(games, margins, turnover_points)
     for day, slate in games.groupby('date', sort=True):
         if prediction_ids is not None and not slate.game_id.isin(prediction_ids).any():
             continue
@@ -66,6 +119,11 @@ def rating_features(games, prediction_ids=None, margin_alpha=MARGIN_ALPHA,
             slate = slate[slate.game_id.isin(prediction_ids)]
         year = int(slate.season.max())
         past = games[(games.date < day) & (games.season >= year - lookback_seasons)]
+        # Forecasting a slate appends unplayed games to the frame, and an
+        # earlier unplayed game would otherwise land in a later game's history
+        # and fit the ratings on NaN scores. Ratings only ever learn from games
+        # that have been played.
+        past = past[past.fit_home.notna() & past.fit_away.notna()]
         if len(past) < MIN_PAST_GAMES:
             continue
         x, y, weights = _design(past, lookup, n, day, half_life_days)
@@ -92,6 +150,28 @@ def rating_features(games, prediction_ids=None, margin_alpha=MARGIN_ALPHA,
     return pd.DataFrame(records, columns=RATING_COLUMNS)
 
 
+BREAK_EVEN = 0.5238  # -110 vig
+
+
+def _against_the_number(graded, prediction, line, actual):
+    """Record from backing the model wherever it disagrees with the posted number.
+
+    This is the only benchmark a product decision can be made from: MAE can
+    improve while the betting record stays under water, which is exactly what
+    this model does. Reported on every run so the comparison cannot lapse.
+    """
+    edge = graded[prediction].to_numpy(float) - graded[line].to_numpy(float)
+    against = graded[actual].to_numpy(float) - graded[line].to_numpy(float)
+    push = against == 0
+    won = np.where(edge > 0, against > 0, against < 0) & ~push
+    wins, losses = int(won.sum()), int((~won & ~push).sum())
+    decided = wins + losses
+    hit_rate = wins / decided if decided else None
+    return {'wins': wins, 'losses': losses, 'pushes': int(push.sum()),
+            'hit_rate': hit_rate, 'break_even': BREAK_EVEN,
+            'clears_vig': bool(hit_rate is not None and hit_rate > BREAK_EVEN)}
+
+
 def market_consensus(game_ids=None):
     """Median closing spread/total per game. Home-perspective margin; the benchmark."""
     query = '''SELECT game_id, percentile_cont(0.5) WITHIN GROUP (ORDER BY spread) spread,
@@ -112,7 +192,7 @@ def run(test_year=2025):
     games = pd.DataFrame(rows,columns=['game_id','season','kickoff','home_id','away_id','neutral_site','home_points','away_points'])
     if games.empty:
         raise ValueError('No completed FBS games ingested')
-    frame = rating_features(games)
+    frame = rating_features(games, margins=turnover_margins())
     train,test = frame[frame.season < test_year],frame[frame.season == test_year].copy()
     if len(train)<100 or test.empty:
         raise ValueError('Insufficient chronological training/test data')
@@ -134,7 +214,15 @@ def run(test_year=2025):
             'market_margin_mae': float(mean_absolute_error(graded.margin, graded.market_margin)),
             'market_winner_accuracy': float(((graded.market_margin > 0) == (graded.margin > 0)).mean()),
             'model_margin_mae_same_games': float(mean_absolute_error(graded.margin, graded.pred_margin)),
+            'spread_record': _against_the_number(graded, 'pred_margin', 'market_margin', 'margin'),
             'note': 'Model error above market error means no demonstrated betting edge.'}
+        priced_total = graded.dropna(subset=['total_line'])
+        if not priced_total.empty:
+            metrics['market_benchmark'].update({
+                'games_with_total': len(priced_total),
+                'market_total_mae': float(mean_absolute_error(priced_total.total, priced_total.total_line)),
+                'model_total_mae_same_games': float(mean_absolute_error(priced_total.total, priced_total.pred_total)),
+                'total_record': _against_the_number(priced_total, 'pred_total', 'total_line', 'total')})
     with connect() as conn:
         run_id=conn.execute("INSERT INTO cfb_model_v1.prediction_runs(model_version,kind,configuration,metrics) VALUES (%s,%s,%s,%s) RETURNING id",('score-ridge-v1','historical_backtest',json.dumps({'test_year':test_year,**RATING_CONFIG}),json.dumps(metrics))).fetchone()[0]
         with conn.pipeline():
