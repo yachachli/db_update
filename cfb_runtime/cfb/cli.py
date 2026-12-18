@@ -47,6 +47,8 @@ def main():
     pou=sub.add_parser('pou-backtest'); pou.add_argument('--years',type=int,nargs='+',default=[2023,2024,2025])
     pou.add_argument('--allow-missing-games',action='store_true',help='Record missing offensive-history games without filling zeros; maximum 1 percent')
     backtest=sub.add_parser('backtest'); backtest.add_argument('--test-year',type=int,default=2025)
+    fore=sub.add_parser('forecast'); fore.add_argument('--horizon-days',type=int,default=45)
+    fore.add_argument('--dry-run',action='store_true',help='Score the slate without writing rows')
     args=parser.parse_args()
     if args.command=='migrate': migrate(); print('Schema ready')
     elif args.command=='games': ingest_games(args.years)
@@ -121,6 +123,10 @@ def main():
     elif args.command=='backtest':
         from cfb.backtest import run
         run(args.test_year)
+    elif args.command=='forecast':
+        import json
+        from cfb.forecast import forecast
+        print(json.dumps(forecast(args.horizon_days,dry_run=args.dry_run),indent=2),flush=True)
 
 
 if __name__=='__main__': main()
